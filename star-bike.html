@@ -234,6 +234,7 @@
     }
   </style>
   <script src="assets/config.js"></script>
+  <script src="assets/ble-debug.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.4/dist/confetti.browser.min.js"></script>
 </head>
 
@@ -390,36 +391,9 @@
   <script>
 
     console.log('BullWatt Training');
-
-    // define a new console
-    
-    var console = (function (oldCons) {
-      return {
-        log: function (text) {
-          oldCons.log(text);
-          if (typeof window.pushTechnicalLog === 'function') {
-            window.pushTechnicalLog(text);
-          }
-
-        },
-        error: function (text) {
-          oldCons.error(text);
-          if (typeof window.pushTechnicalLog === 'function') {
-            window.pushTechnicalLog(text);
-          }
-        },
-        warn: function (text) {
-          oldCons.warn(text);
-          if (typeof window.pushTechnicalLog === 'function') {
-            window.pushTechnicalLog(text);
-          }
-        }
-      };
-    }(window.console));
-
-    //Then redefine the old console
-    window.console = console;
-    
+    if (typeof window.pushTechnicalLog === 'function') {
+      window.pushTechnicalLog('BullWatt Training');
+    }
 
     var samplingLog = 20;
 
@@ -445,6 +419,9 @@
 
     var connectableDevice = null;
     var connectableDeviceCardio = null;
+    var isTrainerConnecting = false;
+    var hasReceivedTrainerData = false;
+    var trainerDataWarningId = null;
 
 
 
@@ -529,10 +506,14 @@
     }
 
     async function connectBLE() {
-      let isConnecting = false;
+      if (isTrainerConnecting || connectableDevice !== null) return;
+      isTrainerConnecting = true;
+      let trainerConnection = null;
+      let initializationPromise = null;
+      let connectionError = null;
+      document.getElementById('startConnection').disabled = true;
       try {
         if (connectableDevice == null) {
-          isConnecting = true;
           showConnectionPopup();
 
           const filter = {
@@ -540,14 +521,39 @@
               { services: ['00001826-0000-1000-8000-00805f9b34fb'] }
             ]
           };
+          console.log('[BLE] Device chooser: opening');
           const device = await navigator.bluetooth.requestDevice(filter);
-          connectableDevice = Connectable({ device,
-            onConnected: handleOnConnected,
+          hasReceivedTrainerData = false;
+          console.log('[BLE] Device chooser: selected', device.name);
+          trainerConnection = Connectable({ device,
+            onConnected: function () {
+              initializationPromise = handleOnConnected(trainerConnection);
+              // Older Auuki versions ignore the returned promise. Observe any
+              // rejection immediately, then await the same promise below.
+              initializationPromise.catch(function () {});
+              return initializationPromise;
+            },
             onData: handleOnData,
             onDisconnect: handleOnDisconnectFTMS,
-            onConnectFail: handleOnConnectFailFTMS
+            onConnectFail: function (error) {
+              connectionError = error || new Error('Auuki reported a trainer connection failure');
+              handleOnConnectFailFTMS(connectionError);
+            }
           });
-          await connectableDevice.connect({});
+          connectableDevice = trainerConnection;
+          // Auuki's original connect() returns undefined, including on success.
+          await trainerConnection.connect({});
+          if (initializationPromise) await initializationPromise;
+          if (connectionError) throw connectionError;
+          if (!initializationPromise || connectableDevice !== trainerConnection || !trainerConnection.isConnected()) {
+            throw new Error('Trainer connection did not reach a ready state; see the preceding BLE step');
+          }
+
+          if (!hasReceivedTrainerData) {
+            trainerDataWarningId = setTimeout(function () {
+              console.warn('[BLE] Connected, but no indoor bike data received after 10 seconds');
+            }, 10000);
+          }
 
           if (isPaused) {
             resumeSession();
@@ -575,27 +581,49 @@
         }
 
       } catch (error) {
-        console.log('Argh! ' + error);
-      } finally {
-        if (isConnecting) {
-          hideConnectionPopup();
+        console.error('[BLE] Trainer connection failed', error);
+        if (trainerConnection && trainerConnection.isConnected()) {
+          try {
+            // Use Auuki's shutdown so it disables automatic reconnection.
+            await trainerConnection.disconnect();
+          } catch (disconnectError) {
+            console.error('[BLE] Trainer cleanup failed', disconnectError);
+          }
         }
+        connectableDevice = null;
+      } finally {
+        isTrainerConnecting = false;
+        document.getElementById('startConnection').disabled = false;
+        hideConnectionPopup();
       }
     }
 
+    async function handleOnConnected(trainerConnection) {
+      console.log('[BLE] handleOnConnected: entered');
+      const trainer = trainerConnection.services.trainer;
+      if (!trainer || !trainer.isStarted() || !trainer.characteristics.control) {
+        throw new Error('FTMS trainer or control characteristic is not ready');
+      }
 
-
-    function handleOnConnected(event) {
-      //connectable
-      connectableDevice.services.trainer.start();
-      connectableDevice.services.trainer.setPowerTarget({ power: currentPower });
-      connectableDevice.services.trainer.characteristics.measurement.startNotificationsWithRetry(handleNotifications);
-
-      activity.deviceName = connectableDevice.getName();
+      // Service.setup() already started notifications and requested FTMS control.
+      // Do not restart the service or overlap GATT writes with subscriptions here.
+      console.log('[BLE] Initial power target: starting', currentPower);
+      const success = await trainer.setPowerTarget({ power: currentPower });
+      if (!success) throw new Error('Initial FTMS power target failed');
+      console.log('[BLE] Initial power target: write completed');
+      activity.deviceName = trainerConnection.getName();
+      console.log('[BLE] handleOnConnected: completed');
     }
 
     function handleOnData(event) {
-      //console.log(event);
+      // Connectable can also deliver battery or heart rate data from other services.
+      if (!('speed' in event || 'power' in event || 'cadence' in event)) return;
+      if (!hasReceivedTrainerData) {
+        hasReceivedTrainerData = true;
+        clearTimeout(trainerDataWarningId);
+        console.log('[BLE] First indoor bike data received', event);
+      }
+      if (activity.startTime !== 0) handleTrainerData(event);
     }
 
     function pauseSession() {
@@ -636,7 +664,8 @@
     }
 
     function handleOnDisconnectFTMS(event) {
-      console.log(event);
+      console.warn('[BLE] Trainer disconnected', event);
+      clearTimeout(trainerDataWarningId);
    
       connectableDevice = null;
       speed = 0;
@@ -648,7 +677,8 @@
     }
 
     function handleOnConnectFailFTMS(event) {
-      console.log(event);
+      console.error('[BLE] Trainer connection callback failed', event);
+      clearTimeout(trainerDataWarningId);
    
       connectableDevice = null;
       hideConnectionPopup();
@@ -899,9 +929,7 @@
     }
 
 
-    function handleNotifications(event) {
-
-      const res = indoorBikeData.decode(event);
+    function handleTrainerData(res) {
 
       if (samplingLog > 0) {
         samplingLog--;
@@ -1152,8 +1180,10 @@
 
         return true;
       } else {
-        ChromeSamples.setStatus('Web Bluetooth API is not available.\n' +
-          'Please make sure the "Experimental Web Platform features" flag is enabled.');
+        console.error('[BLE] Web Bluetooth is unavailable', {
+          secureContext: window.isSecureContext,
+          userAgent: navigator.userAgent
+        });
         return false;
       }
     }
