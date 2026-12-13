@@ -525,22 +525,23 @@
           const device = await navigator.bluetooth.requestDevice(filter);
           hasReceivedTrainerData = false;
           console.log('[BLE] Device chooser: selected', device.name);
-          trainerConnection = FTMSConnection({ device,
+          trainerConnection = Connectable({ device,
             onConnected: function () {
               initializationPromise = handleOnConnected(trainerConnection);
-              // Observe initialization errors immediately, then await the same
-              // promise below before starting the training session.
+              // Older Auuki versions ignore the returned promise. Observe any
+              // rejection immediately, then await the same promise below.
               initializationPromise.catch(function () {});
               return initializationPromise;
             },
             onData: handleOnData,
             onDisconnect: handleOnDisconnectFTMS,
             onConnectFail: function (error) {
-              connectionError = error || new Error('FTMS reported a trainer connection failure');
+              connectionError = error || new Error('Auuki reported a trainer connection failure');
               handleOnConnectFailFTMS(connectionError);
             }
           });
           connectableDevice = trainerConnection;
+          // Auuki's original connect() returns undefined, including on success.
           await trainerConnection.connect({});
           if (initializationPromise) await initializationPromise;
           if (connectionError) throw connectionError;
@@ -583,7 +584,7 @@
         console.error('[BLE] Trainer connection failed', error);
         if (trainerConnection && trainerConnection.isConnected()) {
           try {
-            // Close the FTMS connection before allowing another attempt.
+            // Use Auuki's shutdown so it disables automatic reconnection.
             await trainerConnection.disconnect();
           } catch (disconnectError) {
             console.error('[BLE] Trainer cleanup failed', disconnectError);
@@ -604,7 +605,7 @@
         throw new Error('FTMS trainer or control characteristic is not ready');
       }
 
-      // The FTMS connection already started notifications and requested control.
+      // Service.setup() already started notifications and requested FTMS control.
       // Do not restart the service or overlap GATT writes with subscriptions here.
       console.log('[BLE] Initial power target: starting', currentPower);
       const success = await trainer.setPowerTarget({ power: currentPower });
