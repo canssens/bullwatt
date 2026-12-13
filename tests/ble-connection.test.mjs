@@ -47,7 +47,7 @@ function createPage({ awaitCallback = false, connectResult, failConnection = fal
     clearInterval() {},
     setTimeout() { return 1; },
     clearTimeout() {},
-    Connectable(callbacks) {
+    FTMSConnection(callbacks) {
       const connection = {
         services: {
           trainer: {
@@ -64,7 +64,7 @@ function createPage({ awaitCallback = false, connectResult, failConnection = fal
         getName: () => device.name,
         async connect() {
           if (failConnection) {
-            // Legacy Auuki can swallow the error and forward undefined.
+            // Verify that the page also handles callbacks without an error.
             callbacks.onConnectFail();
             return;
           }
@@ -72,7 +72,7 @@ function createPage({ awaitCallback = false, connectResult, failConnection = fal
           if (awaitCallback) {
             await callbacks.onConnected();
           } else {
-            // Legacy Auuki ignores the asynchronous callback and returns undefined.
+            // Verify that the page observes initialization independently.
             callbacks.onConnected();
           }
           return connectResult;
@@ -97,8 +97,8 @@ function createPage({ awaitCallback = false, connectResult, failConnection = fal
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
 for (const version of [
-  { name: 'legacy Auuki', awaitCallback: false, connectResult: undefined },
-  { name: 'Auuki awaiting onConnected', awaitCallback: true, connectResult: true }
+  { name: 'asynchronous initialization callback', awaitCallback: false, connectResult: undefined },
+  { name: 'awaited initialization callback', awaitCallback: true, connectResult: true }
 ]) {
   test(`${version.name}: waits for initial power before starting the session`, async () => {
     const { context, elements, state, powerWrite } = createPage(version);
@@ -140,7 +140,7 @@ for (const version of [
   }
 }
 
-test('legacy connection failure with an undefined error does not start the session', async () => {
+test('connection failure with an undefined error does not start the session', async () => {
   const { context, state, elements } = createPage({ failConnection: true });
   await context.connectBLE();
   assert.equal(state.writes, 0);
